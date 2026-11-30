@@ -23,7 +23,7 @@ def get_data(batch_size, network_time_params, fn, seed):
     states, stims = make_ds_ww(fn, time_steps)
 
     # Scale down Wang-Wong firing rates
-    states = states / 20.
+    states = states / 40.
 
     train_states, train_stims, test_states, test_stims = split_dataset(states, stims, seed)
 
@@ -36,7 +36,7 @@ def train_wta_in_pmd(
         seed,
         fn_target_data,
         batch_size=32,
-        lr_lateral=1e+2,
+        lr_lateral=1e+1,
         lr_self=1e-3,
         lambda_fr_reg=1e-6,
         num_epochs=3,
@@ -64,6 +64,15 @@ def train_wta_in_pmd(
                                   target='pmd',
                                   initializer=initialize_self_excitation_connection)
 
+    # Scale down connections targeting L2/3E to match realistic PSP under tau = 100 ms (tau_0 = 0.5 ms)
+    with torch.no_grad():
+        l23e_scale = 0.5 / 1000.0
+
+        network.connections['recurrent_pmd_pmd'].weights[0::8, :]        *= l23e_scale
+        network.connections['background_background_pmd'].weights[0::8]   *= l23e_scale
+        network.connections['input_input_pmd'].weights[0::8]             *= l23e_scale
+        network.connections['self_excitation_pmd_pmd'].weights[0::8, :]  *= l23e_scale
+
 
     # Prepare train and test data, and optimizer
     train_loader, test_states, test_stims = get_data(batch_size, network.params['model']['time_params'],
@@ -82,9 +91,6 @@ def train_wta_in_pmd(
 
     def run_wta_pmd_batch(stim_batch, true_states, plot=False):
         output = network.run(stim_batch, adjoint=train_with_adjoint, stochastic=train_with_noise, device=device)
-
-        # firing_rates = network.get_firing_rates(output)
-        # pred_states = network.read_out(output, mode='trajectory')
 
         membrane_potential = output[:, :, 16:32]
         adaptation = output[:, :, 32:]
@@ -124,18 +130,6 @@ def train_wta_in_pmd(
 
                     test_loss, fr_reg_test, firing_rates = run_wta_pmd_batch(test_stims, test_states, plot=True)
 
-                    # for i in range(5):
-                    #     print(test_stims[i])
-                    #
-                    #     plt.plot(firing_rates[:, i, 0], color='blue')
-                    #     plt.plot(firing_rates[:, i, 8], color='orange')
-                    #     plt.plot(test_states[i, :, 0], linestyle='--', color='blue')
-                    #     plt.plot(test_states[i, :, 1], linestyle='--', color='orange')
-                    #     plt.show()
-                    #
-                    # network.analysis.visualize_weights(conn_name='lateral_pmd_pmd')
-                    # network.analysis.visualize_weights(conn_name='self_excitation_pmd_pmd')
-
                     print('Epoch {:02d} | Iter {:02d} | Train Loss {:.4f} | Test Loss {:.4f}'.format(
                         epoch, itr // test_freq, loss.item(), test_loss.item()))
 
@@ -160,4 +154,4 @@ if __name__ == '__main__':
 
     for seed in range(1, 11):
         print('Seed:', seed)
-        train_wta_in_pmd(seed, fn_target_data, train_with_adjoint=False, train_with_noise=False)
+        train_wta_in_pmd(seed, fn_target_data, train_with_adjoint=False, train_with_noise=True)

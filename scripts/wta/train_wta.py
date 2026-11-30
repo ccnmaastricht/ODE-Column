@@ -11,8 +11,6 @@ from src.utils.paths import config_path, data_path, models_path
 from src.utils.loss_functions import huber_loss_wta, compute_fr_ceiling_penalty
 from src.utils.set_seed import set_seed
 
-from test_pmd_wta import plot_firing_rates_per_layer
-
 
 
 def make_input_pairs():
@@ -129,12 +127,10 @@ def initialize_self_excitation_connection(network_params):
     # Multiply with synaptic strength
     baseline_synaptic_strength = network_params['general_params']['synaptic_strength']['baseline']
     init = torch.tensor(init * baseline_synaptic_strength, dtype=torch.float32)
-    init *= 0.5 / 1000.0 # L2/3 scale down
 
     # Weight initialization
     size_area = network_params['source'].num_columns
-    init = torch.tile(init, (size_area, size_area))
-    init_weights = abs(torch.normal(mean=init, std=0.1))
+    init_weights = torch.tile(init, (size_area, size_area))
 
     mask = torch.tile(mask, (size_area, size_area))
     mask *= network_params['source'].internal_mask

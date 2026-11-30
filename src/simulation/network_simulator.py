@@ -238,8 +238,6 @@ class NetworkSimulator:
             sim_wrapper = NetworkOdeWrapper(self.network, None, None, 0.0)
             resting_state = odeint(sim_wrapper, self.initial_state, self.time_vec, method='euler')
 
-            blep = resting_state[:, 0, :]
-
             resting_state = resting_state[-1, :, :self.network.num_populations * 2]
             self.initial_state[:, :self.network.num_populations * 2] = resting_state
 
