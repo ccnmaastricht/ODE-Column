@@ -11,12 +11,14 @@ from src.utils.paths import config_path, data_path, models_path
 from src.utils.loss_functions import huber_loss_wta, compute_fr_ceiling_penalty
 from src.utils.set_seed import set_seed
 
+from test_pmd_wta import plot_firing_rates_per_layer
+
 
 
 def make_input_pairs():
     """
     Creates a grid of input pairs (A, B) such that each input rate is always between
-    15.0 and 45.0 and the two have a difference of at least 5.0 and at most 10.0.
+    25.0 and 40.0 and the two have a difference of at least 5.0 and at most 10.0.
     """
     mu_values = np.linspace(25, 40, 100)
 
@@ -82,7 +84,7 @@ def split_dataset(states, stims, seed, test_fraction=0.1):
         states[test_idx],
         stims[test_idx])
 
-def get_data(batch_size, network_time_params, fn, seed):
+def get_data(fn, batch_size, network_time_params, seed, scale_down):
     """
     Get the Wang-Wong dataset and create a random train/test split.
     """
@@ -93,7 +95,7 @@ def get_data(batch_size, network_time_params, fn, seed):
     states, stims = make_ds_ww(fn, time_steps)
 
     # Scale down Wang-Wong firing rates
-    states = states / 45.
+    states = states / scale_down
 
     train_states, train_stims, test_states, test_stims = split_dataset(states, stims, seed)
 
@@ -138,21 +140,20 @@ def initialize_self_excitation_connection(network_params):
     weights = init_weights * mask
     return weights, mask
 
-def build_wta_network(area='mt', optimize_connectivity=False):
+def build_wta_network(area, model_config, general_config, optimize_connectivity=False):
     """
     Build the two-column WTA decision-making network. If optimize_connectivity=True,
     the recurrent (column-intrinsic) weights can be updated during training.
     """
-    config = config_path('wta_params.toml')
-    general_config = config_path('general_params_wta.toml')
-    network = BrainNetwork.from_toml(config, general_config)
+    network = BrainNetwork.from_toml(model_config, general_config)
 
     if optimize_connectivity:
         network.add_area(area, 2, intrinsic_trainable=True)
     else:
         network.add_area(area, 2)
 
-    network.add_input_connection(area, 2, receptive_field_size=1, stride=1, trainable=False, std=0.0)
+    network.add_input_connection(area, 2, receptive_field_size=1,
+                                 stride=1, trainable=False, std=0.0)
     network.add_lateral_connection(area, trainable=True)
     network.add_output_connection(area, trainable=False)
 
@@ -161,68 +162,56 @@ def build_wta_network(area='mt', optimize_connectivity=False):
                                   target=area,
                                   initializer=initialize_self_excitation_connection)
 
+    # Scale down connections targeting L2/3E to match realistic PSP
+    # under tau = 100 ms (tau_0 = 0.5 ms)
+    with torch.no_grad():
+        l23e_scale = 0.5 / 100.0
+
+        network.connections[f'recurrent_{area}_{area}'].weights[0::8, :]        *= l23e_scale
+        network.connections[f'background_background_{area}'].weights[0::8]      *= l23e_scale
+        network.connections[f'input_input_{area}'].weights[0::8]                *= l23e_scale
+        network.connections[f'self_excitation_{area}_{area}'].weights[0::8, :]  *= l23e_scale
+
     return network
 
-def train_wta(
-        fn_target_data,
-        seed,
-        batch_size=32,
-        lr_lateral=1e+2,
-        lr_self=1e-2,
-        lambda_fr_reg=1e-6,
-        num_epochs=3,
-        test_freq=10,
-        train_with_adjoint=True,
-        train_with_noise=True,
-        device=torch.device('cpu')):
+def wta_training_loop(network, optimizer, train_loader, test_stims, test_states, lambda_fr_reg,
+                      num_epochs, test_freq, train_with_adjoint, train_with_noise, area, seed, device):
     """
     Train a BrainNetwork to perform winner-take-all decision-making.
     """
-    set_seed(seed)
-
-    # Build network
-    network = build_wta_network()
-
-    # Prepare train and test data, and optimizer
-    train_loader, test_states, test_stims = get_data(batch_size, network.params['model']['time_params'], fn_target_data, seed)
-    test_states = test_states.to(device)
-    optimizer = torch.optim.RMSprop([{'params': network.connections[f'lateral_mt_mt'].weights, 'lr': lr_lateral},
-                                     {'params': network.connections[f'self_excitation_mt_mt'].weights, 'lr': lr_self}])
-
     # Store losses
     train_losses = []
     train_fr_reg = []
     test_losses = []
     test_fr_reg = []
 
-    # Start training loop
+
+    def run_wta_batch(stim_batch, true_states):
+        output = network.run(stim_batch, adjoint=train_with_adjoint,
+                             stochastic=train_with_noise, device=device)
+
+        membrane_potential = output[:, :, 16:32]
+        adaptation = output[:, :, 32:]
+        firing_rates = network.dynamics.compute_firing_rate(membrane_potential - adaptation)
+        pred_states = firing_rates[:, :, [0, 8]]
+
+        huber_loss = huber_loss_wta(pred_states, true_states)
+
+        fr_reg = compute_fr_ceiling_penalty(firing_rates) * lambda_fr_reg
+        loss = huber_loss + fr_reg
+
+        return loss, fr_reg
+
+
+    # Training loop
     for epoch in range(num_epochs):
 
-        for itr, (true_states, stim_batch) in enumerate(train_loader):
+        for itr, (train_states, stim_batch) in enumerate(train_loader):
 
             optimizer.zero_grad()
-            true_states = true_states.to(device)
+            train_states = train_states.to(device)
 
-            output = network.run(stim_batch, adjoint=train_with_adjoint, stochastic=train_with_noise, device=device)
-
-            # pred_states = network.read_out(output, mode='trajectory')
-            membrane_potential = output[:, :, 16:32]
-            adaptation = output[:, :, 32:]
-            firing_rates = network.dynamics.compute_firing_rate(membrane_potential - adaptation)
-            pred_states = firing_rates[:, :, [0, 8]]
-
-            # for i in range(10):
-            #     plt.plot(pred_states[:, i, 0].detach().numpy())
-            #     plt.plot(pred_states[:, i, 1].detach().numpy())
-            #     plt.plot(true_states[i, :, 0].detach().numpy(), linestyle='--')
-            #     plt.plot(true_states[i, :, 1].detach().numpy(), linestyle='--')
-            #     plt.show()
-
-            huber_loss = huber_loss_wta(pred_states, true_states)
-
-            # firing_rates = network.get_firing_rates(output, return_as_np_array=False)
-            fr_reg = compute_fr_ceiling_penalty(firing_rates) * lambda_fr_reg
-            loss = huber_loss + fr_reg
+            loss, fr_reg = run_wta_batch(stim_batch, train_states)
 
             loss.backward()
             optimizer.step()
@@ -234,29 +223,7 @@ def train_wta(
             if itr % test_freq == 0:
                 with torch.no_grad():
 
-                    output = network.run(test_stims, adjoint=train_with_adjoint, stochastic=train_with_noise, device=device)
-
-                    # pred_states = network.read_out(output, mode='trajectory')
-                    membrane_potential = output[:, :, 16:32]
-                    adaptation = output[:, :, 32:]
-                    firing_rates = network.dynamics.compute_firing_rate(membrane_potential - adaptation)
-                    pred_states = firing_rates[:, :, [0, 8]]
-
-                    test_huber_loss = huber_loss_wta(pred_states, test_states)
-
-                    # firing_rates = network.get_firing_rates(output, return_as_np_array=False)
-                    fr_reg_test = compute_fr_ceiling_penalty(firing_rates) * lambda_fr_reg
-                    test_loss = test_huber_loss + fr_reg_test
-
-                    # for i in range(5):
-                    #     plt.plot(pred_states[:, i, 0].detach().numpy())
-                    #     plt.plot(pred_states[:, i, 1].detach().numpy())
-                    #     plt.plot(test_states[i, :, 0].detach().numpy(), linestyle='--')
-                    #     plt.plot(test_states[i, :, 1].detach().numpy(), linestyle='--')
-                    #     plt.show()
-                    #
-                    # network.analysis.visualize_weights(conn_name='lateral_mt_mt')
-                    # network.analysis.visualize_weights(conn_name='self_excitation_mt_mt')
+                    test_loss, fr_reg_test = run_wta_batch(test_stims, test_states)
 
                     print('Epoch {:02d} | Iter {:02d} | Train Loss {:.4f} | Test Loss {:.4f}'.format(
                         epoch, itr // test_freq, loss.item(), test_loss.item()))
@@ -270,8 +237,59 @@ def train_wta(
                'test_losses': test_losses,
                'test_fr_reg': test_fr_reg}
 
-    torch.save(history, models_path('wta', f'wta_history_{seed}.pt'))
-    network.save(models_path('wta', f'wta_{seed}.pt'))
+    torch.save(history, models_path(f'wta_{area}', f'wta_{area}_history_{seed}.pt'))
+    network.save(models_path(f'wta_{area}', f'wta_{area}_{seed}.pt'))
+
+def train_wta_in_mt(
+        fn_target_data,
+        seed,
+        batch_size=32,
+        lr_lateral=1e+2,
+        lr_self=1e-2,
+        lambda_fr_reg=1e-6,
+        num_epochs=3,
+        test_freq=20,
+        train_with_adjoint=True,
+        train_with_noise=True,
+        device=torch.device('cpu')):
+    """
+    Train a BrainNetwork of two MT columns to perform winner-take-all decision-making.
+    """
+    set_seed(seed)
+
+
+    # Build network
+    config = config_path('wta_params.toml')
+    general_config = config_path('general_params_wta.toml')
+    network = build_wta_network('mt', config, general_config)
+
+    # network.analysis.visualize_weights()
+    plot_firing_rates_per_layer(network)
+
+
+    # Prepare train and test data, and optimizer
+    train_loader, test_states, test_stims = get_data(fn_target_data, batch_size,
+                                                     network.params['model']['time_params'],
+                                                     seed, scale_down=45.0)
+    test_states = test_states.to(device)
+    optimizer = torch.optim.RMSprop([{'params': network.connections[f'lateral_mt_mt'].weights, 'lr': lr_lateral},
+                                     {'params': network.connections[f'self_excitation_mt_mt'].weights, 'lr': lr_self}])
+
+
+    # Train the network
+    wta_training_loop(network,
+                      optimizer,
+                      train_loader,
+                      test_stims,
+                      test_states,
+                      lambda_fr_reg,
+                      num_epochs,
+                      test_freq,
+                      train_with_adjoint,
+                      train_with_noise,
+                      area='mt',
+                      seed=seed,
+                      device=device)
 
 
 
@@ -280,18 +298,18 @@ if __name__ == '__main__':
     fn_target_data      = data_path('ds_wta.pt')
     num_epochs          = 1
     test_freq           = 10
-    train_with_adjoint  = True
-    train_with_noise    = False
+    train_with_adjoint  = False
+    train_with_noise    = True
     device              = torch.device('cpu')
 
     for seed in range(1, 11):
         print('Seed:', seed)
 
-        train_wta(
-        fn_target_data,
-        seed,
-        num_epochs=num_epochs,
-        test_freq=test_freq,
-        train_with_adjoint=train_with_adjoint,
-        train_with_noise=train_with_noise,
-        device=device)
+        train_wta_in_mt(
+            fn_target_data,
+            seed,
+            num_epochs=num_epochs,
+            test_freq=test_freq,
+            train_with_adjoint=train_with_adjoint,
+            train_with_noise=train_with_noise,
+            device=device)

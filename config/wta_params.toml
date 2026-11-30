@@ -5,6 +5,8 @@ input_window    		= [0.5, 3.5]
 
 [solver]
 ode_method = 'rk4'
+noise_sigma = 3.0
+sde_dt = 5e-4
 
 [connection_masks]
 input =			 	[0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0]

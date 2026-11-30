@@ -21,19 +21,42 @@ def invert_rate(r, gain, threshold, d):
     return (u + threshold) / gain
 
 
-target_firing_rates = torch.tensor([[
-    0.014, 0.227, 0.0, 0.0, 0.017, 0.248, 0.100, 0.655
-]])
 
-model_config_path = config_path('pmd_wta_params.toml')
-general_config_path = config_path('general_params_agranular.toml')
+AREA = 'mt'
 
-network = BrainNetwork.from_toml(model_config_path, general_config_path)
-network.add_area('pmd', 1)
+
+
+if AREA == 'pmd':
+    target_firing_rates = torch.tensor([[
+        0.014, 0.227, 0.0, 0.0, 0.017, 0.248, 0.100, 0.655
+    ]])
+
+    model_config_path = config_path('pmd_wta_params.toml')
+    general_config_path = config_path('general_params_agranular.toml')
+
+    network = BrainNetwork.from_toml(model_config_path, general_config_path)
+    network.add_area('pmd', 1)
+
+elif AREA == 'mt':
+    target_firing_rates = torch.tensor([[
+        0.223, 1.669, 4.958, 2.634, 0.199, 4.266, 0.0005, 3.755
+    ]])
+
+    model_config_path = config_path('wta_params.toml')
+    general_config_path = config_path('general_params_wta.toml')
+
+    network = BrainNetwork.from_toml(model_config_path, general_config_path)
+    network.add_area('mt', 1)
+
+
+l23e_scale = 0.5 / 1000.0
+network.connections[f'recurrent_{AREA}_{AREA}'].weights[0::8, :] *= l23e_scale
 
 network.finalize()
 network.constrain_weights()
 
+
+# Compute optimal background weights
 x_target = invert_rate(target_firing_rates, gain=network.gain, threshold=network.threshold, d=network.noise_factor)
 target_current = x_target / network.resistance
 target_total_drive = target_current / network.synapse_time_constant[:, :8]
@@ -43,7 +66,7 @@ target_bg_drive = target_total_drive - drive_rec_target
 
 target_bg_weights = target_bg_drive / 8.0
 target_bg_synapse_counts = target_bg_weights / 0.0878
-target_bg_synapse_counts[:, 0] = target_bg_synapse_counts[:, 0] / 0.0005
+target_bg_synapse_counts[:, 0] = target_bg_synapse_counts[:, 0] / l23e_scale
 print(target_bg_synapse_counts)
 
 
